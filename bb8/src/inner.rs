@@ -96,7 +96,7 @@ impl<M: ManageConnection + Send> PoolInner<M> {
                 let mut conn = match conn {
                     Some(conn) => PooledConnection::new(self, conn),
                     None => {
-                        wait_time_start = Some(Instant::now());
+                        wait_time_start.get_or_insert_with(Instant::now);
                         kind = StatsGetKind::Waited;
                         self.inner.notify.notified().await;
                         continue;
