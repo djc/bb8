@@ -1126,3 +1126,56 @@ async fn test_reuse_on_drop() {
 
     assert_eq!(pool.state().connections, 2);
 }
+
+#[tokio::test]
+async fn test_statistics_get_wait_time_spans_wakeups() {
+    // The first connection reports itself as broken, so returning it wakes the
+    // waiter before a replacement exists and the waiter has to wait again.
+    struct BrokenOnceManager {
+        broken: AtomicBool,
+    }
+
+    impl ManageConnection for BrokenOnceManager {
+        type Connection = FakeConnection;
+        type Error = Error;
+
+        async fn connect(&self) -> Result<Self::Connection, Self::Error> {
+            sleep(Duration::from_millis(10)).await;
+            Ok(FakeConnection)
+        }
+
+        async fn is_valid(&self, _: &mut Self::Connection) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn has_broken(&self, _: &mut Self::Connection) -> bool {
+            self.broken.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    let pool = Pool::builder()
+        .max_size(1)
+        .build(BrokenOnceManager {
+            broken: AtomicBool::new(true),
+        })
+        .await
+        .unwrap();
+
+    let conn = pool.get().await.unwrap();
+    let clone = pool.clone();
+    let waiter = tokio::spawn(async move {
+        clone.get().await.unwrap();
+    });
+
+    sleep(Duration::from_millis(200)).await;
+    drop(conn);
+    waiter.await.unwrap();
+
+    let statistics = pool.state().statistics;
+    assert_eq!(statistics.get_waited, 2);
+    assert!(
+        statistics.get_wait_time >= Duration::from_millis(200),
+        "wait time {:?} should include the whole wait",
+        statistics.get_wait_time
+    );
+}
