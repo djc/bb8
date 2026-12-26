@@ -156,6 +156,9 @@ impl<M: ManageConnection + Send> PoolInner<M> {
         if let (ConnectionState::Present, false) = (state, is_broken || is_expired) {
             locked.put(conn, None, self.inner.clone());
             return;
+        } else if matches!(state, ConnectionState::Invalid) {
+            // `get()` already recorded this connection as closed invalid,
+            // so don't count it again as broken or expired.
         } else if is_broken {
             self.inner.statistics.record(StatsKind::ClosedBroken);
         } else if is_expired {

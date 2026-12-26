@@ -458,6 +458,41 @@ async fn test_now_invalid() {
 }
 
 #[tokio::test]
+async fn test_invalid_connection_not_also_counted_as_broken() {
+    struct Handler;
+
+    impl ManageConnection for Handler {
+        type Connection = FakeConnection;
+        type Error = Error;
+
+        async fn connect(&self) -> Result<Self::Connection, Self::Error> {
+            Ok(FakeConnection)
+        }
+
+        async fn is_valid(&self, _conn: &mut Self::Connection) -> Result<(), Self::Error> {
+            Err(Error)
+        }
+
+        fn has_broken(&self, _: &mut Self::Connection) -> bool {
+            true
+        }
+    }
+
+    let pool = Pool::builder()
+        .max_size(1)
+        .connection_timeout(Duration::from_millis(200))
+        .build(Handler)
+        .await
+        .unwrap();
+
+    assert!(pool.get().await.is_err());
+
+    let statistics = pool.state().statistics;
+    assert!(statistics.connections_closed_invalid > 0);
+    assert_eq!(statistics.connections_closed_broken, 0);
+}
+
+#[tokio::test]
 async fn test_idle_timeout() {
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
