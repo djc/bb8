@@ -215,8 +215,20 @@ impl<M: ManageConnection + Send> PoolInner<M> {
                     if !self.inner.statics.retry_connection
                         || Instant::now() - start > self.inner.statics.connection_timeout
                     {
-                        let mut locked = shared.internals.lock();
-                        locked.connect_failed(approval);
+                        {
+                            let mut locked = shared.internals.lock();
+                            locked.connect_failed(approval);
+                        }
+                        if !self.inner.statics.retry_connection {
+                            // Avoid a busy loop of instantly-failing attempts
+                            // when a waiter immediately approves a new one;
+                            // this matches the minimum retry backoff above.
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                        // The failed attempt freed a slot: wake a waiter in
+                        // `get()` so it can approve a new attempt instead of
+                        // sleeping until its connection timeout.
+                        self.inner.notify.notify_one();
                         return Err(e);
                     } else {
                         self.inner.forward_error(e);

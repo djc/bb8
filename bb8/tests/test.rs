@@ -1179,3 +1179,47 @@ async fn test_statistics_get_wait_time_spans_wakeups() {
         statistics.get_wait_time
     );
 }
+
+#[tokio::test]
+async fn test_get_retries_after_transient_connect_failure() {
+    // The first connection attempt fails; a waiter in `get()` must be woken
+    // when that attempt frees its slot so it can approve a new attempt,
+    // instead of sleeping until the connection timeout.
+    struct FailFirstManager {
+        failures_left: Mutex<u32>,
+    }
+
+    impl ManageConnection for FailFirstManager {
+        type Connection = FakeConnection;
+        type Error = Error;
+
+        async fn connect(&self) -> Result<Self::Connection, Self::Error> {
+            let mut failures_left = self.failures_left.lock().unwrap();
+            if *failures_left > 0 {
+                *failures_left -= 1;
+                Err(Error)
+            } else {
+                Ok(FakeConnection)
+            }
+        }
+
+        async fn is_valid(&self, _conn: &mut Self::Connection) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn has_broken(&self, _: &mut Self::Connection) -> bool {
+            false
+        }
+    }
+
+    let pool = Pool::builder()
+        .max_size(1)
+        .connection_timeout(Duration::from_secs(2))
+        .retry_connection(false)
+        .build_unchecked(FailFirstManager {
+            failures_left: Mutex::new(1),
+        });
+
+    let conn = pool.get().await.unwrap();
+    drop(conn);
+}
