@@ -54,13 +54,12 @@ impl<M: ManageConnection + Send> PoolInner<M> {
             return;
         }
 
-        let this = self.clone();
+        let mut stream = self.replenish_idle_connections(approvals);
+        let pool = Arc::downgrade(&self.inner);
         spawn(async move {
-            let mut stream = this.replenish_idle_connections(approvals);
             while let Some(result) = stream.next().await {
-                match result {
-                    Ok(()) => {}
-                    Err(e) => this.inner.forward_error(e),
+                if let (Err(e), Some(shared)) = (result, pool.upgrade()) {
+                    shared.forward_error(e);
                 }
             }
         });

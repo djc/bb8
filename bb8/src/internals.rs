@@ -41,14 +41,22 @@ impl<M: ManageConnection + Send> SharedPool<M> {
         pool: Weak<Self>,
         approval: Approval,
     ) -> Result<(), M::Error> {
-        let Some(shared) = pool.upgrade() else {
-            return Ok(());
-        };
-
         let start = Instant::now();
         let mut delay = Duration::from_secs(0);
         loop {
-            match shared.connect().await {
+            let Some(shared) = pool.upgrade() else {
+                return Ok(());
+            };
+            let connecting = shared.connect();
+            // don't hold the pool here, or the reaper keeps replacing failed attempts forever
+            drop(shared);
+
+            let conn = connecting.await;
+            let Some(shared) = pool.upgrade() else {
+                return Ok(());
+            };
+
+            match conn {
                 Ok(conn) => {
                     let conn = Conn::new(conn);
                     shared
@@ -69,6 +77,7 @@ impl<M: ManageConnection + Send> SharedPool<M> {
                         shared.forward_error(e);
                         delay = max(Duration::from_millis(200), delay);
                         delay = min(shared.statics.connection_timeout / 2, delay * 2);
+                        drop(shared);
                         sleep(delay).await;
                     }
                 }
