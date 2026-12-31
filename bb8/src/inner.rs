@@ -5,7 +5,6 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use futures_util::TryFutureExt;
 use tokio::spawn;
 use tokio::time::{interval_at, sleep, timeout, Interval};
 
@@ -195,13 +194,7 @@ impl<M: ManageConnection + Send> PoolInner<M> {
         let start = Instant::now();
         let mut delay = Duration::from_secs(0);
         loop {
-            let conn = shared
-                .manager
-                .connect()
-                .and_then(|mut c| async { self.on_acquire_connection(&mut c).await.map(|_| c) })
-                .await;
-
-            match conn {
+            match self.connect().await {
                 Ok(conn) => {
                     let conn = Conn::new(conn);
                     shared
