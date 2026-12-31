@@ -4,7 +4,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use std::{error, fmt};
@@ -12,6 +12,7 @@ use std::{error, fmt};
 use futures_util::future::{err, lazy, ok, pending, ready, try_join_all, FutureExt};
 use futures_util::stream::{FuturesUnordered, TryStreamExt};
 use tokio::sync::oneshot;
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1178,4 +1179,57 @@ async fn test_statistics_get_wait_time_spans_wakeups() {
         "wait time {:?} should include the whole wait",
         statistics.get_wait_time
     );
+}
+
+#[tokio::test]
+async fn test_drop_pool_while_connecting() {
+    // Connects once. Later attempts hang, or fail and are retried.
+    struct OnceManager {
+        conn: Mutex<Option<Arc<()>>>,
+        hang: bool,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl ManageConnection for OnceManager {
+        type Connection = Arc<()>;
+        type Error = Error;
+
+        async fn connect(&self) -> Result<Self::Connection, Self::Error> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let conn = self.conn.lock().unwrap().take();
+            match conn {
+                Some(conn) => Ok(conn),
+                None if self.hang => pending().await,
+                None => Err(Error),
+            }
+        }
+
+        async fn is_valid(&self, _: &mut Self::Connection) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn has_broken(&self, _: &mut Self::Connection) -> bool {
+            false
+        }
+    }
+
+    for hang in [false, true] {
+        let conn = Arc::new(());
+        let idle = Arc::downgrade(&conn);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::builder().min_idle(2).build_unchecked(OnceManager {
+            conn: Mutex::new(Some(conn)),
+            hang,
+            attempts: attempts.clone(),
+        });
+
+        while attempts.load(Ordering::SeqCst) < 2 {
+            yield_now().await;
+        }
+        assert_eq!(idle.strong_count(), 1);
+
+        // The second attempt must not keep the pool, and with it the idle connection, alive.
+        drop(pool);
+        assert_eq!(idle.strong_count(), 0, "hang: {hang}");
+    }
 }

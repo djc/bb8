@@ -1,14 +1,16 @@
-use std::cmp::min;
+use std::cmp::{max, min};
 use std::collections::VecDeque;
+use std::future::Future;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 use tokio::sync::Notify;
+use tokio::time::sleep;
 
 use crate::api::{Builder, ManageConnection, QueueStrategy, State, Statistics};
 use crate::lock::Mutex;
@@ -17,7 +19,7 @@ use crate::lock::Mutex;
 #[allow(missing_debug_implementations)]
 pub(crate) struct SharedPool<M: ManageConnection + Send> {
     pub(crate) statics: Builder<M>,
-    pub(crate) manager: M,
+    pub(crate) manager: Arc<M>,
     pub(crate) internals: Mutex<PoolInternals<M>>,
     pub(crate) notify: Arc<Notify>,
     pub(crate) statistics: AtomicStatistics,
@@ -27,10 +29,72 @@ impl<M: ManageConnection + Send> SharedPool<M> {
     pub(crate) fn new(statics: Builder<M>, manager: M) -> Self {
         Self {
             statics,
-            manager,
+            manager: Arc::new(manager),
             internals: Mutex::new(PoolInternals::default()),
             notify: Arc::new(Notify::new()),
             statistics: AtomicStatistics::default(),
+        }
+    }
+
+    /// Connects in the background, retrying until `connection_timeout` has passed
+    pub(crate) async fn add_connection(
+        pool: Weak<Self>,
+        approval: Approval,
+    ) -> Result<(), M::Error> {
+        let start = Instant::now();
+        let mut delay = Duration::from_secs(0);
+        loop {
+            let Some(shared) = pool.upgrade() else {
+                return Ok(());
+            };
+            let connecting = shared.connect();
+            // don't hold the pool here, or the reaper keeps replacing failed attempts forever
+            drop(shared);
+
+            let conn = connecting.await;
+            let Some(shared) = pool.upgrade() else {
+                return Ok(());
+            };
+
+            match conn {
+                Ok(conn) => {
+                    let conn = Conn::new(conn);
+                    shared
+                        .internals
+                        .lock()
+                        .put(conn, Some(approval), shared.clone());
+                    shared.statistics.record(StatsKind::Created);
+                    return Ok(());
+                }
+                Err(e) => {
+                    if !shared.statics.retry_connection
+                        || Instant::now() - start > shared.statics.connection_timeout
+                    {
+                        let mut locked = shared.internals.lock();
+                        locked.connect_failed(approval);
+                        return Err(e);
+                    } else {
+                        shared.forward_error(e);
+                        delay = max(Duration::from_millis(200), delay);
+                        delay = min(shared.statics.connection_timeout / 2, delay * 2);
+                        drop(shared);
+                        sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets up a single connection, without keeping the pool alive
+    pub(crate) fn connect(&self) -> impl Future<Output = Result<M::Connection, M::Error>> {
+        let manager = self.manager.clone();
+        let customizer = self.statics.connection_customizer.clone();
+        async move {
+            let mut conn = manager.connect().await?;
+            if let Some(customizer) = customizer {
+                customizer.on_acquire(&mut conn).await?;
+            }
+            Ok(conn)
         }
     }
 
