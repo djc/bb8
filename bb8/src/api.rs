@@ -5,6 +5,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::inner::PoolInner;
@@ -214,7 +215,7 @@ pub struct Builder<M: ManageConnection> {
     /// Queue strategy (FIFO or LIFO)
     pub(crate) queue_strategy: QueueStrategy,
     /// User-supplied trait object responsible for initializing connections
-    pub(crate) connection_customizer: Option<Box<dyn CustomizeConnection<M::Connection, M::Error>>>,
+    pub(crate) connection_customizer: Option<Arc<dyn CustomizeConnection<M::Connection, M::Error>>>,
     _p: PhantomData<M>,
 }
 
@@ -410,7 +411,7 @@ impl<M: ManageConnection> Builder<M> {
         mut self,
         connection_customizer: Box<dyn CustomizeConnection<M::Connection, M::Error>>,
     ) -> Self {
-        self.connection_customizer = Some(connection_customizer);
+        self.connection_customizer = Some(connection_customizer.into());
         self
     }
 

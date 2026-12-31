@@ -17,7 +17,7 @@ use crate::lock::Mutex;
 #[allow(missing_debug_implementations)]
 pub(crate) struct SharedPool<M: ManageConnection + Send> {
     pub(crate) statics: Builder<M>,
-    pub(crate) manager: M,
+    pub(crate) manager: Arc<M>,
     pub(crate) internals: Mutex<PoolInternals<M>>,
     pub(crate) notify: Arc<Notify>,
     pub(crate) statistics: AtomicStatistics,
@@ -27,7 +27,7 @@ impl<M: ManageConnection + Send> SharedPool<M> {
     pub(crate) fn new(statics: Builder<M>, manager: M) -> Self {
         Self {
             statics,
-            manager,
+            manager: Arc::new(manager),
             internals: Mutex::new(PoolInternals::default()),
             notify: Arc::new(Notify::new()),
             statistics: AtomicStatistics::default(),
