@@ -1,5 +1,6 @@
 use std::cmp::min;
 use std::collections::VecDeque;
+use std::future::Future;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -31,6 +32,19 @@ impl<M: ManageConnection + Send> SharedPool<M> {
             internals: Mutex::new(PoolInternals::default()),
             notify: Arc::new(Notify::new()),
             statistics: AtomicStatistics::default(),
+        }
+    }
+
+    /// Sets up a single connection, without keeping the pool alive
+    pub(crate) fn connect(&self) -> impl Future<Output = Result<M::Connection, M::Error>> {
+        let manager = self.manager.clone();
+        let customizer = self.statics.connection_customizer.clone();
+        async move {
+            let mut conn = manager.connect().await?;
+            if let Some(customizer) = customizer {
+                customizer.on_acquire(&mut conn).await?;
+            }
+            Ok(conn)
         }
     }
 

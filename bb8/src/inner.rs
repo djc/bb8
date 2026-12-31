@@ -133,9 +133,7 @@ impl<M: ManageConnection + Send> PoolInner<M> {
     }
 
     pub(crate) async fn connect(&self) -> Result<M::Connection, M::Error> {
-        let mut conn = self.inner.manager.connect().await?;
-        self.on_acquire_connection(&mut conn).await?;
-        Ok(conn)
+        self.inner.connect().await
     }
 
     /// Return connection back in to the pool
@@ -219,13 +217,6 @@ impl<M: ManageConnection + Send> PoolInner<M> {
                     }
                 }
             }
-        }
-    }
-
-    async fn on_acquire_connection(&self, conn: &mut M::Connection) -> Result<(), M::Error> {
-        match self.inner.statics.connection_customizer.as_ref() {
-            Some(customizer) => customizer.on_acquire(conn).await,
-            None => Ok(()),
         }
     }
 
