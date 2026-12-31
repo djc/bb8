@@ -1,15 +1,16 @@
-use std::cmp::min;
+use std::cmp::{max, min};
 use std::collections::VecDeque;
 use std::future::Future;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 use tokio::sync::Notify;
+use tokio::time::sleep;
 
 use crate::api::{Builder, ManageConnection, QueueStrategy, State, Statistics};
 use crate::lock::Mutex;
@@ -32,6 +33,46 @@ impl<M: ManageConnection + Send> SharedPool<M> {
             internals: Mutex::new(PoolInternals::default()),
             notify: Arc::new(Notify::new()),
             statistics: AtomicStatistics::default(),
+        }
+    }
+
+    /// Connects in the background, retrying until `connection_timeout` has passed
+    pub(crate) async fn add_connection(
+        pool: Weak<Self>,
+        approval: Approval,
+    ) -> Result<(), M::Error> {
+        let Some(shared) = pool.upgrade() else {
+            return Ok(());
+        };
+
+        let start = Instant::now();
+        let mut delay = Duration::from_secs(0);
+        loop {
+            match shared.connect().await {
+                Ok(conn) => {
+                    let conn = Conn::new(conn);
+                    shared
+                        .internals
+                        .lock()
+                        .put(conn, Some(approval), shared.clone());
+                    shared.statistics.record(StatsKind::Created);
+                    return Ok(());
+                }
+                Err(e) => {
+                    if !shared.statics.retry_connection
+                        || Instant::now() - start > shared.statics.connection_timeout
+                    {
+                        let mut locked = shared.internals.lock();
+                        locked.connect_failed(approval);
+                        return Err(e);
+                    } else {
+                        shared.forward_error(e);
+                        delay = max(Duration::from_millis(200), delay);
+                        delay = min(shared.statics.connection_timeout / 2, delay * 2);
+                        sleep(delay).await;
+                    }
+                }
+            }
         }
     }
 

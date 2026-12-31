@@ -1,17 +1,16 @@
-use std::cmp::{max, min};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::spawn;
-use tokio::time::{interval_at, sleep, timeout, Interval};
+use tokio::time::{interval_at, timeout, Interval};
 
 use crate::api::{
     AddError, Builder, ConnectionState, ManageConnection, PooledConnection, RunError, State,
 };
-use crate::internals::{Approval, ApprovalIter, Conn, SharedPool, StatsGetKind, StatsKind};
+use crate::internals::{ApprovalIter, Conn, SharedPool, StatsGetKind, StatsKind};
 
 pub(crate) struct PoolInner<M: ManageConnection + Send> {
     inner: Arc<SharedPool<M>>,
@@ -73,8 +72,8 @@ impl<M: ManageConnection + Send> PoolInner<M> {
     ) -> FuturesUnordered<impl Future<Output = Result<(), M::Error>>> {
         let stream = FuturesUnordered::new();
         for approval in approvals {
-            let this = self.clone();
-            stream.push(async move { this.add_connection(approval).await });
+            let pool = Arc::downgrade(&self.inner);
+            stream.push(SharedPool::add_connection(pool, approval));
         }
         stream
     }
@@ -179,45 +178,6 @@ impl<M: ManageConnection + Send> PoolInner<M> {
             .internals
             .lock()
             .state((&self.inner.statistics).into())
-    }
-
-    // Outside of Pool to avoid borrow splitting issues on self
-    async fn add_connection(&self, approval: Approval) -> Result<(), M::Error> {
-        let new_shared = Arc::downgrade(&self.inner);
-        let shared = match new_shared.upgrade() {
-            None => return Ok(()),
-            Some(shared) => shared,
-        };
-
-        let start = Instant::now();
-        let mut delay = Duration::from_secs(0);
-        loop {
-            match self.connect().await {
-                Ok(conn) => {
-                    let conn = Conn::new(conn);
-                    shared
-                        .internals
-                        .lock()
-                        .put(conn, Some(approval), self.inner.clone());
-                    self.inner.statistics.record(StatsKind::Created);
-                    return Ok(());
-                }
-                Err(e) => {
-                    if !self.inner.statics.retry_connection
-                        || Instant::now() - start > self.inner.statics.connection_timeout
-                    {
-                        let mut locked = shared.internals.lock();
-                        locked.connect_failed(approval);
-                        return Err(e);
-                    } else {
-                        self.inner.forward_error(e);
-                        delay = max(Duration::from_millis(200), delay);
-                        delay = min(self.inner.statics.connection_timeout / 2, delay * 2);
-                        sleep(delay).await;
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn builder(&self) -> &Builder<M> {
